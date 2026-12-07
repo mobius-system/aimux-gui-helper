@@ -91,7 +91,7 @@ use std::{thread, time::Duration};
 #[cfg(windows)]
 use windows::core::PWSTR;
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, TRUE};
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -100,7 +100,7 @@ use windows::Win32::System::Threading::{
 #[cfg(windows)]
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 #[cfg(windows)]
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, LogicalToPhysicalPointForPerMonitorDPI};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -349,60 +349,16 @@ unsafe fn get_process_name_by_pid(pid: u32) -> String {
 }
 
 #[cfg(windows)]
-/// Convert a rect reported by `GetWindowRect` (window/logical space) to
-/// physical screen pixels.
-///
-/// DPI-virtualized windows (unaware / system-aware on another monitor) report
-/// logical coordinates; `SetCursorPos`, `SendInput` and `BitBlt` from a
-/// per-monitor-v2 process all use physical pixels. Mixing the two without this
-/// conversion is exactly the 25% click offset seen at 125% scaling.
-#[cfg(windows)]
-pub(crate) fn physical_rect(hwnd: HWND, rect: RECT) -> RECT {
-    let mut top_left = POINT { x: rect.left, y: rect.top };
-    let mut bottom_right = POINT { x: rect.right, y: rect.bottom };
-    let ok_top_left = unsafe { LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut top_left) }.as_bool();
-    let ok_bottom_right = unsafe { LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut bottom_right) }.as_bool();
-    if ok_top_left && ok_bottom_right {
-        RECT { left: top_left.x, top: top_left.y, right: bottom_right.x, bottom: bottom_right.y }
-    } else {
-        rect
-    }
-}
-
-/// Effective visual scale for a window: monitor DPI scale for aware windows,
-/// physical/logical geometry ratio for virtualized ones.
-#[cfg(windows)]
-pub(crate) fn effective_scale_factor(hwnd: HWND) -> f64 {
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-        return 1.0;
-    }
-    let logical_width = rect.right - rect.left;
-    let physical = physical_rect(hwnd, rect);
-    let physical_width = physical.right - physical.left;
-    let geometry = if logical_width > 0 && physical_width > 0 {
-        f64::from(physical_width) / f64::from(logical_width)
-    } else {
-        1.0
-    };
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let dpi_scale = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
-    geometry.max(dpi_scale)
-}
-
 unsafe fn get_window_bounds_json(hwnd: HWND) -> Value {
     let mut rect = RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err() {
         return json!({ "x": 0, "y": 0, "width": 0, "height": 0 });
     }
-    // Report physical pixels: these values are fed straight into input
-    // injection and into the look image <-> screen transform.
-    let physical = physical_rect(hwnd, rect);
     json!({
-        "x": physical.left,
-        "y": physical.top,
-        "width": physical.right - physical.left,
-        "height": physical.bottom - physical.top,
+        "x": rect.left,
+        "y": rect.top,
+        "width": rect.right - rect.left,
+        "height": rect.bottom - rect.top,
     })
 }
 
@@ -451,7 +407,8 @@ fn list_windows_impl(
         let class_name = unsafe { get_window_class(hwnd) };
         let (is_browser, browser_family) = classify_browser(&process_name);
         let wref = store.insert_window(NativeHandle::new(hwnd.0 as isize));
-        let scale_factor = effective_scale_factor(hwnd);
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        let scale_factor = if dpi > 0 { f64::from(dpi) / 96.0 } else { 1.0 };
         let owner = unsafe { GetWindow(hwnd, GW_OWNER).ok() };
         let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
         let kind = if class_name == "#32768" {
