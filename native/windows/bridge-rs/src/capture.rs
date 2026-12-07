@@ -58,6 +58,7 @@ pub fn screenshot(
     target_ref: &WindowRef,
     include_elements: bool,
     max_dimension: Option<u32>,
+    respect_overlap: bool,
 ) -> Result<Value, ProtocolError> {
     #[cfg(not(windows))]
     {
@@ -65,6 +66,7 @@ pub fn screenshot(
         let _ = target_ref;
         let _ = include_elements;
         let _ = max_dimension;
+        let _ = respect_overlap;
         Err(ProtocolError::new(
             "Screenshot capture is only supported on Windows",
             ErrorCode::UnsupportedPlatform,
@@ -73,7 +75,13 @@ pub fn screenshot(
 
     #[cfg(windows)]
     {
-        screenshot_impl(store, target_ref, include_elements, max_dimension)
+        screenshot_impl(
+            store,
+            target_ref,
+            include_elements,
+            max_dimension,
+            respect_overlap,
+        )
     }
 }
 
@@ -100,6 +108,7 @@ fn screenshot_impl(
     target_ref: &WindowRef,
     include_elements: bool,
     max_dimension: Option<u32>,
+    respect_overlap: bool,
 ) -> Result<Value, ProtocolError> {
     // 1. Look up the window handle.
     let native = store.get_window(target_ref).ok_or_else(|| {
@@ -115,6 +124,15 @@ fn screenshot_impl(
     // 2. Check for minimized state.
     let is_minimized = unsafe { IsIconic(hwnd).as_bool() };
     if is_minimized {
+        // respect_overlap captures the composited screen, which simply does not
+        // contain a minimized window. Fail loudly instead of returning a black
+        // frame that looks like a broken app.
+        if respect_overlap {
+            return Err(ProtocolError::new(
+                "respect_overlap requires a visible window, but it is minimized",
+                ErrorCode::CaptureFailed,
+            ));
+        }
         warnings.push("window_minimized".to_owned());
     }
 
@@ -155,8 +173,9 @@ fn screenshot_impl(
     // SAFETY: All GDI objects are created and destroyed within this
     // function.  Object lifetimes follow the Acquire → Use → Release
     // pattern with proper cleanup on every error path.
-    let (png_base64, output_width, output_height) =
-        unsafe { gdi_capture_to_base64(hwnd, x, y, width, height, max_dimension) }?;
+    let (png_base64, output_width, output_height) = unsafe {
+        gdi_capture_to_base64(hwnd, x, y, width, height, max_dimension, respect_overlap)
+    }?;
 
     let state_id = StateId::fresh("s");
 
@@ -227,7 +246,7 @@ pub(crate) fn capture_bgra(hwnd: HWND) -> Result<Frame, ProtocolError> {
 
     // SAFETY: the dimensions are positive and the HWND comes from the caller's
     // window ref.
-    unsafe { gdi_capture_bgra(hwnd, x, y, width, height) }
+    unsafe { gdi_capture_bgra(hwnd, x, y, width, height, false) }
 }
 
 /// Perform GDI capture of the given window and return a base64-encoded PNG.
@@ -243,8 +262,9 @@ unsafe fn gdi_capture_to_base64(
     width: i32,
     height: i32,
     max_dimension: Option<u32>,
+    respect_overlap: bool,
 ) -> Result<(String, u32, u32), ProtocolError> {
-    let frame = gdi_capture_bgra(hwnd, window_x, window_y, width, height)?;
+    let frame = gdi_capture_bgra(hwnd, window_x, window_y, width, height, respect_overlap)?;
     let source_width = frame.width;
     let source_height = frame.height;
     let mut bits = frame.pixels;
@@ -312,6 +332,7 @@ unsafe fn gdi_capture_bgra(
     window_y: i32,
     width: i32,
     height: i32,
+    respect_overlap: bool,
 ) -> Result<Frame, ProtocolError> {
     // Acquire the window DC.
     let hdc_window = GetDC(hwnd);
@@ -348,8 +369,15 @@ unsafe fn gdi_capture_bgra(
     // DirectComposition): their pixels never land in the GDI surface, so plain
     // PrintWindow or BitBlt returns a black frame. Chromium's own snapshot code
     // (ui/snapshot/snapshot_win.cc) uses the same flag; available since Win 8.1.
-    let pw_ok = PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(2));
-    if !pw_ok.as_bool() {
+    // respect_overlap means "show what the user actually sees": skip
+    // PrintWindow entirely and blit the composited screen region, so windows
+    // covering the target appear instead of being painted over.
+    let pw_ok = if respect_overlap {
+        false
+    } else {
+        PrintWindow(hwnd, hdc_mem, PRINT_WINDOW_FLAGS(2)).as_bool()
+    };
+    if !pw_ok && !respect_overlap {
         // PrintWindow can fail for various reasons.  We note it but
         // continue — the DC might still have partial content.
     }
@@ -390,11 +418,12 @@ unsafe fn gdi_capture_bgra(
     // PrintWindow frequently returns a successful but black bitmap for GPU
     // surfaces (Chromium/Electron). Fall back to the compositor-visible screen
     // pixels only when the semantic capture failed or is effectively blank.
-    let print_window_blank = bits
-        .chunks_exact(4)
-        .step_by(97)
-        .all(|pixel| pixel[0] < 8 && pixel[1] < 8 && pixel[2] < 8);
-    if !pw_ok.as_bool() || dib_ok == 0 || print_window_blank {
+    let print_window_blank = !respect_overlap
+        && bits
+            .chunks_exact(4)
+            .step_by(97)
+            .all(|pixel| pixel[0] < 8 && pixel[1] < 8 && pixel[2] < 8);
+    if respect_overlap || !pw_ok || dib_ok == 0 || print_window_blank {
         let screen_dc = GetDC(HWND(std::ptr::null_mut()));
         if !screen_dc.is_invalid()
             && BitBlt(

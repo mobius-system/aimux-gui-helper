@@ -442,6 +442,12 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
         .get("maxDimension")
         .and_then(Value::as_u64)
         .map(|value| value.clamp(1, 16_384) as u32);
+    // false (default): the window's own rendered content, even when occluded.
+    // true: the composited screen region, so overlapping windows stay visible.
+    let respect_overlap = args
+        .get("respectOverlap")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let read_text = args
         .get("readText")
         .and_then(Value::as_str)
@@ -511,7 +517,13 @@ fn handle_look(args: &Value) -> Result<Value, ProtocolError> {
     if !is_outline_only {
         let wref = windows_bridge::refs::WindowRef::parse(&root_ref)
             .ok_or_else(|| invalid(format!("Invalid root ref '{root_ref}'")))?;
-        let shot = capture::screenshot(&mut store, &wref, scope_ref.is_none(), max_dimension)?;
+        let shot = capture::screenshot(
+            &mut store,
+            &wref,
+            scope_ref.is_none(),
+            max_dimension,
+            respect_overlap,
+        )?;
         if let Some(capture) = shot.get("capture") {
             image_w = number_at(capture, "width", fw).max(1.0);
             image_h = number_at(capture, "height", fh).max(1.0);
