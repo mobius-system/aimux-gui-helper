@@ -489,7 +489,7 @@ unsafe fn gdi_capture_bgra(
                     screen_height,
                     SRCCOPY,
                 )
-                .is_ok()
+                .as_bool()
             }
         {
             dib_ok = GetDIBits(
