@@ -23,6 +23,7 @@ HELPER_VERSION=""
 PROTOCOL_VERSION=""
 AIMUX_MIN_VERSION=""
 NOTES=""
+MANIFEST_NAME="manifest.json"
 DRY_RUN=0
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -36,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --protocol-version) PROTOCOL_VERSION="${2:-}"; shift 2 ;;
     --aimux-min-version) AIMUX_MIN_VERSION="${2:-}"; shift 2 ;;
     --notes) NOTES="${2:-}"; shift 2 ;;
+    --manifest-name) MANIFEST_NAME="${2:-}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1" ;;
@@ -59,13 +61,13 @@ REMOTE_NAME="${REMOTE_NAME:-$(basename "$EXE")}"
 SHA="$(sha256sum "$EXE" | cut -d' ' -f1)"
 SIZE="$(stat -c %s "$EXE")"
 URL="$CDN_BASE/$PLATFORM/$REMOTE_NAME"
-MANIFEST_URL="$CDN_BASE/manifest.json"
+MANIFEST_URL="$CDN_BASE/$MANIFEST_NAME"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-echo "[publish] fetching $TARGET:$DIR/manifest.json"
-scp -q "$TARGET:$DIR/manifest.json" "$work/manifest.json" \
+echo "[publish] fetching $TARGET:$DIR/$MANIFEST_NAME"
+scp -q "$TARGET:$DIR/$MANIFEST_NAME" "$work/manifest.json" \
   || die "could not fetch the manifest; refusing to write a fresh one"
 
 python3 - "$work/manifest.json" <<'PY' "$PLATFORM" "$HELPER_VERSION" "$PROTOCOL_VERSION" "$AIMUX_MIN_VERSION" "$NOTES" "$URL" "$SHA" "$SIZE"
@@ -104,7 +106,7 @@ fi
 
 echo "[publish] uploading $EXE -> $TARGET:$DIR/$PLATFORM/$REMOTE_NAME"
 scp -q "$EXE" "$TARGET:$DIR/$PLATFORM/$REMOTE_NAME"
-scp -q "$work/manifest.json" "$TARGET:$DIR/manifest.json"
+scp -q "$work/manifest.json" "$TARGET:$DIR/$MANIFEST_NAME"
 
 echo "[publish] verifying $MANIFEST_URL"
 served_manifest="$(curl -fsS --max-time 30 "$MANIFEST_URL" 2>/dev/null || true)"
