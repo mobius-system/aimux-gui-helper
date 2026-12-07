@@ -149,6 +149,14 @@ fn screenshot_fast_impl(
         ));
     }
 
+    // Screen pixels are physical; the window rect is virtualized for DPI-unaware
+    // windows. Capture the physical region and scale it into the window-sized
+    // output so the rest of the pipeline keeps one coordinate space.
+    let physical = crate::window::physical_rect(
+        hwnd,
+        RECT { left: x, top: y, right: x + width, bottom: y + height },
+    );
+
     let (output_width, output_height) =
         output_size(width as u32, height as u32, max_dimension);
     let mut warnings: Vec<String> = Vec::new();
@@ -166,9 +174,16 @@ fn screenshot_fast_impl(
     // Fast path: the window is in front, so the screen holds its pixels. This
     // is one compositor blit, including the downscale.
     if is_foreground && !is_minimized {
-        if let Ok(candidate) =
-            unsafe { screen_capture_bgra(x, y, width, height, output_width, output_height) }
-        {
+        if let Ok(candidate) = unsafe {
+            screen_capture_bgra(
+                physical.left,
+                physical.top,
+                physical.right - physical.left,
+                physical.bottom - physical.top,
+                output_width,
+                output_height,
+            )
+        } {
             if !is_blank(&candidate) {
                 buffer = Some(candidate);
                 strategy = "screen";
@@ -193,9 +208,16 @@ fn screenshot_fast_impl(
     // Last resort, identical to the normal capture fallback: screen pixels even
     // without foreground, which may include an overlapping window.
     if buffer.is_none() {
-        if let Ok(candidate) =
-            unsafe { screen_capture_bgra(x, y, width, height, output_width, output_height) }
-        {
+        if let Ok(candidate) = unsafe {
+            screen_capture_bgra(
+                physical.left,
+                physical.top,
+                physical.right - physical.left,
+                physical.bottom - physical.top,
+                output_width,
+                output_height,
+            )
+        } {
             if !is_blank(&candidate) {
                 buffer = Some(candidate);
                 strategy = "screen_fallback";

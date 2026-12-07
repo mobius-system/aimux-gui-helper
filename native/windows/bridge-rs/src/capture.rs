@@ -93,9 +93,9 @@ pub fn screenshot(
 use windows::Win32::Foundation::{HWND, RECT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
-    SRCCOPY,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HALFTONE, HGDIOBJ, SRCCOPY,
 };
 #[cfg(windows)]
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -150,6 +150,13 @@ fn screenshot_impl(
         (rect.left, rect.top, w, h)
     };
 
+    // Capture stays at the window's own (possibly virtualized) size so
+    // PrintWindow renders natively; input/screen maths use physical pixels.
+    let physical = crate::window::physical_rect(
+        hwnd,
+        RECT { left: x, top: y, right: x + width, bottom: y + height },
+    );
+
     if width == 0 || height == 0 {
         warnings.push("zero_sized_window".to_owned());
         // Return capture metadata with zero dimensions and no image data.
@@ -158,8 +165,8 @@ fn screenshot_impl(
             "target": target_ref.to_string(),
             "capture": {
                 "stateId": state_id,
-                "x": x,
-                "y": y,
+                "x": physical.left,
+                "y": physical.top,
                 "width": 0,
                 "height": 0,
                 "imageFormat": "png",
@@ -174,7 +181,17 @@ fn screenshot_impl(
     // function.  Object lifetimes follow the Acquire → Use → Release
     // pattern with proper cleanup on every error path.
     let (png_base64, output_width, output_height) = unsafe {
-        gdi_capture_to_base64(hwnd, x, y, width, height, max_dimension, respect_overlap)
+        gdi_capture_to_base64(
+            hwnd,
+            physical.left,
+            physical.top,
+            physical.right - physical.left,
+            physical.bottom - physical.top,
+            width,
+            height,
+            max_dimension,
+            respect_overlap,
+        )
     }?;
 
     let state_id = StateId::fresh("s");
@@ -184,8 +201,8 @@ fn screenshot_impl(
         "target": target_ref.to_string(),
         "capture": {
             "stateId": state_id,
-            "x": x,
-            "y": y,
+            "x": physical.left,
+            "y": physical.top,
             "width": output_width,
             "height": output_height,
             "imageFormat": "png",
@@ -244,9 +261,25 @@ pub(crate) fn capture_bgra(hwnd: HWND) -> Result<Frame, ProtocolError> {
         ));
     }
 
+    let physical = crate::window::physical_rect(
+        hwnd,
+        RECT { left: x, top: y, right: x + width, bottom: y + height },
+    );
+
     // SAFETY: the dimensions are positive and the HWND comes from the caller's
     // window ref.
-    unsafe { gdi_capture_bgra(hwnd, x, y, width, height, false) }
+    unsafe {
+        gdi_capture_bgra(
+            hwnd,
+            physical.left,
+            physical.top,
+            physical.right - physical.left,
+            physical.bottom - physical.top,
+            width,
+            height,
+            false,
+        )
+    }
 }
 
 /// Perform GDI capture of the given window and return a base64-encoded PNG.
@@ -257,14 +290,25 @@ pub(crate) fn capture_bgra(hwnd: HWND) -> Result<Frame, ProtocolError> {
 #[cfg(windows)]
 unsafe fn gdi_capture_to_base64(
     hwnd: HWND,
-    window_x: i32,
-    window_y: i32,
+    screen_x: i32,
+    screen_y: i32,
+    screen_width: i32,
+    screen_height: i32,
     width: i32,
     height: i32,
     max_dimension: Option<u32>,
     respect_overlap: bool,
 ) -> Result<(String, u32, u32), ProtocolError> {
-    let frame = gdi_capture_bgra(hwnd, window_x, window_y, width, height, respect_overlap)?;
+    let frame = gdi_capture_bgra(
+        hwnd,
+        screen_x,
+        screen_y,
+        screen_width,
+        screen_height,
+        width,
+        height,
+        respect_overlap,
+    )?;
     let source_width = frame.width;
     let source_height = frame.height;
     let mut bits = frame.pixels;
@@ -328,8 +372,10 @@ unsafe fn gdi_capture_to_base64(
 #[cfg(windows)]
 unsafe fn gdi_capture_bgra(
     hwnd: HWND,
-    window_x: i32,
-    window_y: i32,
+    screen_x: i32,
+    screen_y: i32,
+    screen_width: i32,
+    screen_height: i32,
     width: i32,
     height: i32,
     respect_overlap: bool,
@@ -426,10 +472,25 @@ unsafe fn gdi_capture_bgra(
     if respect_overlap || !pw_ok || dib_ok == 0 || print_window_blank {
         let screen_dc = GetDC(HWND(std::ptr::null_mut()));
         if !screen_dc.is_invalid()
-            && BitBlt(
-                hdc_mem, 0, 0, width, height, screen_dc, window_x, window_y, SRCCOPY,
-            )
-            .is_ok()
+            && screen_width > 0
+            && screen_height > 0
+            && {
+                SetStretchBltMode(hdc_mem, HALFTONE);
+                StretchBlt(
+                    hdc_mem,
+                    0,
+                    0,
+                    width,
+                    height,
+                    screen_dc,
+                    screen_x,
+                    screen_y,
+                    screen_width,
+                    screen_height,
+                    SRCCOPY,
+                )
+                .is_ok()
+            }
         {
             dib_ok = GetDIBits(
                 hdc_mem,
